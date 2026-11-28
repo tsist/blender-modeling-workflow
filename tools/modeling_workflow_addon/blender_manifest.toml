@@ -1,13 +1,13 @@
 schema_version = "1.0.0"
 id = "modeling_workflow"
-version = "0.1.14"
-name = "Modeling Workflow"
-tagline = "Review generated models and adopt editable native candidates"
+version = "1.0.0-rc.1"
+name = "建模工作台"
+tagline = "导入与比选模型，整理网格并导出交换文件"
 maintainer = "Blender AI"
 type = "add-on"
 tags = ["Object", "Import-Export"]
-blender_version_min = "5.2.0"
+blender_version_min = "5.3.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Read reports and adopt verified candidates into a new scene"
+files = "读取模型、候选报告和参考图，保存交换文件"

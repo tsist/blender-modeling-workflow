@@ -202,7 +202,7 @@ def normalize_pre_submit_recovery_document(value):
 
 
 def _normalize_manifest_v1(value):
-    obj(value, ('schema_version', 'operation', 'input', 'provenance', 'preview',
+    obj(value, ('schema_version', 'operation', 'input', 'provenance', 'preview', 'normalize', 'rig_handoff',
                 'credential_ref', 'ledger_file', 'task_id', 'task_ids', 'request', 'authorization_descriptor', 'binding_descriptor',
                 'max_bytes', 'recovery_descriptor', 'partial_descriptor', 'requests', 'query_limit',
                 'poll_interval_seconds', 'items', 'max_total_bytes'),
@@ -211,7 +211,7 @@ def _normalize_manifest_v1(value):
         raise ContractError('Expected modeling manifest schema 1.0')
     operation = value['operation']
     if operation == 'import_local':
-        obj(value, ('schema_version', 'operation', 'input', 'provenance', 'preview'), ('input',))
+        obj(value, ('schema_version', 'operation', 'input', 'provenance', 'preview', 'normalize', 'rig_handoff'), ('input',))
         out = {'schema_version': '1.0', 'operation': operation, 'input': file_descriptor(value['input'])}
         provenance = value.get('provenance', {'provider': 'local'})
         obj(provenance, ('provider', 'task_id', 'model'), ('provider',))
@@ -235,6 +235,21 @@ def _normalize_manifest_v1(value):
         if not isinstance(views, list) or not 1 <= len(views) <= 4 or len(set(views)) != len(views) or any(v not in ('front', 'back', 'threequarter', 'side') for v in views):
             raise ContractError('Invalid preview views')
         out['preview'] = settings
+        if 'rig_handoff' in value:
+            if type(value['rig_handoff']) is not bool:
+                raise ContractError('rig_handoff must be a boolean')
+            out['rig_handoff'] = value['rig_handoff']
+        if 'normalize' in value:
+            if out.get('rig_handoff'):
+                raise ContractError('Preserve native rig and animation transforms during a rig handoff')
+            requested = value['normalize']
+            obj(requested, ('source_front', 'ground', 'apply_scale'))
+            normalization = {'source_front': '-Y', 'ground': True, 'apply_scale': True, **requested}
+            if (normalization['source_front'] not in ('+X','-X','+Y','-Y') or
+                    any(type(normalization[key]) is not bool for key in ('ground','apply_scale'))):
+                raise ContractError('Invalid normalization; source_front is horizontal, ground/apply_scale are booleans')
+            out['normalize'] = normalization
+            out['preview']['front_axis'] = '-Y'
         return out
     if operation not in ('submit', 'submit_batch', 'query', 'query_batch', 'download', 'download_batch', 'resume_download', 'bind_unknown'):
         raise ContractError('Unsupported modeling manifest operation')
@@ -348,6 +363,9 @@ def _schemas_v1():
                     'samples': {'type': 'integer', 'minimum': 1, 'maximum': 128},
                     'views': {'type': 'array', 'minItems': 1, 'maxItems': 4, 'uniqueItems': True,
                               'items': {'enum': ['front', 'back', 'threequarter', 'side']}}}})
+            props.update(rig_handoff={'type': 'boolean'}, normalize={'type': 'object',
+                'additionalProperties': False, 'properties': {'source_front': {'enum': ['+X','-X','+Y','-Y']},
+                'ground': {'type': 'boolean'}, 'apply_scale': {'type':'boolean'}}})
             required.append('input')
         else:
             props.update(credential_ref=reference, ledger_file={'type': 'string', 'description': 'Absolute canonical financial ledger path, matching authorization.ledger_file for submit; external recovery does not create it'})
@@ -468,7 +486,7 @@ def normalize_manifest(value):
             raise ContractError('Immutable approval append evidence aliases the mutable ledger')
         return out
     if value.get('operation') == 'import_local':
-        obj(value, ('schema_version','operation','provider','input','provenance','preview'),
+        obj(value, ('schema_version','operation','provider','input','provenance','preview','normalize','rig_handoff'),
             ('schema_version','operation','provider','input'))
         if provider not in ('local','tripo-cn','meshy','tripo-overseas'):
             raise ContractError('Unsupported import provenance provider')

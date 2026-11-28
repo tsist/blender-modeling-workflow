@@ -28,7 +28,7 @@ $ctl = './blenderctl.ps1'
 
 ### 第二步：把外部候选导入为原生 `.blend`
 
-每次任务在 `work/audit/<batch>//jobs` 建独立作业目录，原文件留着对照。按候选格式选对应入口：
+每次任务在 `work/audit/<batch>/>/jobs` 建独立作业目录，原文件留着对照。按候选格式选对应入口：
 
 - **Studio 静态 FBX（带同次导出清单）**：先跑 `& $ctl modeling describe --operation studio_fbx --schema` 核对字段，再用 `modeling run --params $paramsFile` 直入，完整保住原角点法线。
 - **本地静态 GLB**：把 `--modeling-release 0.1.14` 放在子命令前面，先跑 `modeling describe --operation import_local --schema`，再提交 `modeling run --params $paramsFile` 完成导入、贴图打包、双项重开校验与预览出图。
