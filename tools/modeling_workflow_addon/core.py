@@ -1,7 +1,7 @@
 """Native GLB handoff. No provider calls, no flattening, no global preferences.
 
-create_candidate and verify_candidate are background-only. The UI may only
-append a verified candidate as a new scene; it never resets an existing scene.
+create_candidate and verify_candidate are background-only. Report adoption
+appends a verified candidate as a new scene without resetting existing scenes.
 """
 from array import array
 import hashlib
@@ -11,9 +11,9 @@ from pathlib import Path
 import struct
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
-VERSION = '0.1.14'
+VERSION = '1.0.0-rc.1'
 OWNER = 'modeling_workflow_v1'
 
 
@@ -35,7 +35,7 @@ def write_json(path, value):
     temp.rename(path)
 
 
-def preflight_glb(path):
+def preflight_glb(path, *, rig_handoff=False):
     """Same conservative embedded-resource boundary as public exchange GLB."""
     path = Path(path)
     size = path.stat().st_size
@@ -52,8 +52,8 @@ def preflight_glb(path):
     for item in [*doc.get('buffers', []), *doc.get('images', [])]:
         if 'uri' in item and not item['uri'].startswith('data:'):
             raise ValueError('Only embedded GLB resources are supported')
-    if doc.get('animations') or doc.get('skins'):
-        raise ValueError('This candidate workflow currently accepts static unrigged GLB only')
+    if (doc.get('animations') or doc.get('skins')) and not rig_handoff:
+        raise ValueError('Use explicit rig_handoff for GLB animations and skins')
     return doc
 
 
@@ -122,16 +122,99 @@ def snapshot(scene=None):
         image_rows.append({'name': image.name, 'size': list(image.size), 'source': image.source,
                            'color_space': image.colorspace_settings.name, 'packed': True,
                            'packed_sha256': hashlib.sha256(image.packed_file.data).hexdigest()})
-    return {'meshes': meshes, 'materials': materials, 'images': image_rows,
+    result = {'meshes': meshes, 'materials': materials, 'images': image_rows,
             'objects': [{'name': o.name, 'type': o.type,
                          'parent': o.parent.name if o.parent else None,
                          'matrix_world': [list(row) for row in o.matrix_world]}
                         for o in sorted(scene.objects, key=lambda item: item.name)
                         if not o.get('mw_preview')]}
+    managed = json.loads(scene.get(OWNER, '{}'))
+    if managed.get('rig_handoff'):
+        result['rig_handoff'] = _rig_content(scene)
+    for key in ('studio_glb', 'normalization'):
+        if key in managed:
+            result[key] = managed[key]
+    return result
+
+
+def _rig_content(scene):
+    armatures = [{'object': obj.name,
+                  'bones': [{'name': bone.name, 'parent': bone.parent.name if bone.parent else None,
+                             'rest_matrix': [list(row) for row in bone.matrix_local]} for bone in obj.data.bones]}
+                 for obj in scene.objects if obj.type == 'ARMATURE']
+    actions = []
+    for action in sorted(bpy.data.actions, key=lambda value: value.name):
+        curves = []
+        for layer in action.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    for curve in bag.fcurves:
+                        curves.append({'slot': bag.slot_handle, 'path': curve.data_path, 'axis': curve.array_index,
+                                       'keys': [list(point.co) for point in curve.keyframe_points]})
+        actions.append({'name': action.name, 'frame_range': list(action.frame_range), 'curves': curves})
+    skins = []
+    for obj in scene.objects:
+        bindings = [mod.object.name for mod in obj.modifiers if mod.type == 'ARMATURE' and mod.object]
+        if obj.type != 'MESH' or not bindings:
+            continue
+        weights = [[(group.group, group.weight) for group in vertex.groups] for vertex in obj.data.vertices]
+        encoded = json.dumps(weights, separators=(',',':'), allow_nan=False).encode()
+        skins.append({'object': obj.name, 'armatures': bindings,
+                      'groups': [group.name for group in obj.vertex_groups],
+                      'weights_sha256': hashlib.sha256(encoded).hexdigest()})
+    return {'armatures': armatures, 'actions': actions, 'skins': skins}
+
+
+def _ancestry_depth(obj):
+    depth = 0
+    while obj.parent:
+        obj = obj.parent
+        depth += 1
+    return depth
+
+
+def normalize_geometry(scene, settings):
+    return normalize_mesh_objects(scene.objects, settings)
+
+
+def normalize_mesh_objects(objects, settings):
+    objects = list(objects)
+    if any(obj.type not in ('MESH','EMPTY') or obj.animation_data or obj.constraints for obj in objects):
+        raise ValueError('Geometry normalization requires static mesh/empty objects')
+    angles = {'-Y': 0.0, '+Y': math.pi, '+X': -math.pi / 2, '-X': math.pi / 2}
+    bpy.context.view_layer.update()
+    rotate = Matrix.Rotation(angles[settings['source_front']], 4, 'Z')
+    low, _ = _mesh_bounds(objects)
+    transform = Matrix.Translation((0, 0, -low.z if settings['ground'] else 0)) @ rotate
+    worlds = {obj: transform @ obj.matrix_world for obj in objects}
+    for obj in sorted(objects, key=_ancestry_depth):
+        world = worlds[obj]
+        if settings['apply_scale']:
+            translation, rotation, _ = world.decompose()
+            clean = rotation.to_matrix().to_4x4()
+            clean.translation = translation
+            if obj.type == 'MESH':
+                if obj.data.users > 1 or not obj.data.is_editable:
+                    obj.data = obj.data.copy()
+                delta = clean.inverted() @ world
+                obj.data.transform(delta, shape_keys=True)
+                if delta.determinant() < 0:
+                    obj.data.flip_normals()
+                obj.data.update()
+            obj.matrix_parent_inverse = Matrix.Identity(4)
+            world = clean
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+    low, high = _mesh_bounds(objects)
+    return {**settings, 'target_front': '-Y', 'bounds_min': list(low), 'bounds_max': list(high)}
 
 
 def _bounds(scene):
-    points = [o.matrix_world @ Vector(c) for o in scene.objects if o.type == 'MESH' for c in o.bound_box]
+    return _mesh_bounds(scene.objects)
+
+
+def _mesh_bounds(objects):
+    points = [o.matrix_world @ Vector(c) for o in objects if o.type == 'MESH' for c in o.bound_box]
     if not points or not all(math.isfinite(v) for point in points for v in point):
         raise ValueError('Candidate needs a finite mesh bounding box')
     low = Vector([min(c[i] for c in points) for i in range(3)])
@@ -217,7 +300,30 @@ def _require_background():
         raise ValueError('Candidate construction and reopen verification require an isolated background Blender')
 
 
-def create_candidate(manifest, job_directory):
+def studio_fbx_normals(scene=None):
+    scene = scene or bpy.context.scene
+    rows = []
+    for obj in sorted(scene.objects, key=lambda item: item.name):
+        if obj.type != 'MESH':
+            continue
+        mesh = obj.data
+        rows.append({'object': obj.name, 'domain': mesh.normals_domain,
+                     'custom_split_normals': mesh.has_custom_normals,
+                     'corner_normals_sha256': data_hash(mesh.corner_normals, 'vector', 'f', 3),
+                     'smooth_faces_sha256': data_hash(mesh.polygons, 'use_smooth', 'b', 1),
+                     'sharp_edges_sha256': data_hash(mesh.edges, 'use_edge_sharp', 'b', 1)})
+    return rows
+
+
+def verify_studio_fbx(binding, normals, scene=None):
+    scene = scene or bpy.context.scene
+    if json.loads(scene.get(OWNER, '{}')).get('studio_fbx') != binding:
+        raise ValueError('Studio FBX provenance differs on reopen')
+    if studio_fbx_normals(scene) != normals:
+        raise ValueError('Studio FBX corner normals or shading flags differ on reopen')
+
+
+def create_candidate(manifest, job_directory, *, native_import=None, studio_binding=None):
     from .contract import normalize_manifest
     _require_background()
     manifest = normalize_manifest(manifest)
@@ -227,20 +333,40 @@ def create_candidate(manifest, job_directory):
     source = Path(manifest['input']['file'])
     if digest(source) != manifest['input']['expected_sha256']:
         raise ValueError('Input SHA changed')
-    preflight_glb(source)
+    if native_import is None:
+        preflight_glb(source, rig_handoff=manifest.get('rig_handoff', False))
     candidate = job / 'output-candidate.blend'
     if candidate.exists():
         raise ValueError('Candidate destination already exists')
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    imported = bpy.ops.import_scene.gltf(filepath=str(source), import_pack_images=True,
-                                        import_shading='NORMALS', bone_heuristic='BLENDER',
-                                        disable_bone_shape=True, import_scene_as_collection=False)
-    if 'FINISHED' not in imported:
-        raise ValueError('Native GLB import did not finish')
+    studio_fbx = None
+    if native_import is None:
+        imported = bpy.ops.import_scene.gltf(filepath=str(source), import_pack_images=True,
+                                            import_shading='NORMALS', bone_heuristic='BLENDER',
+                                            disable_bone_shape=True, import_scene_as_collection=False)
+        if 'FINISHED' not in imported:
+            raise ValueError('Native GLB import did not finish')
+    else:
+        studio_fbx = native_import(source)
     scene = bpy.context.scene
     scene.name = 'ModelingCandidate'
-    scene[OWNER] = json.dumps({'schema_version': '1.0', 'source_sha256': manifest['input']['expected_sha256'],
-                               'provenance': manifest.get('provenance', {})}, ensure_ascii=False)
+    provenance = {'schema_version': '1.0', 'source_sha256': manifest['input']['expected_sha256'],
+                  'provenance': manifest.get('provenance', {})}
+    evidence = {}
+    if studio_fbx is not None:
+        provenance['studio_fbx'] = studio_fbx
+        evidence = {'input_adapter': 'STUDIO_FBX_STATIC_V1', 'studio_fbx': studio_fbx,
+                    'native_normals': studio_fbx_normals(scene)}
+    elif studio_binding is not None:
+        provenance['studio_glb'] = studio_binding
+        evidence = {'input_adapter': 'STUDIO_GLB_V1', 'studio_glb': studio_binding}
+    if manifest.get('rig_handoff'):
+        provenance['rig_handoff'] = True
+        evidence['handoff_department'] = 'rigging'
+    if 'normalize' in manifest:
+        provenance['normalization'] = normalize_geometry(scene, manifest['normalize'])
+        evidence['normalization'] = provenance['normalization']
+    scene[OWNER] = json.dumps(provenance, ensure_ascii=False)
     before = snapshot(scene)
     if not before['meshes']:
         raise ValueError('No mesh objects imported')
@@ -253,6 +379,8 @@ def create_candidate(manifest, job_directory):
     if before != after:
         write_json(job / 'output-reopen-mismatch.json', {'before': before, 'after': after})
         raise ValueError('Native save/reopen content mismatch')
+    if studio_fbx is not None:
+        verify_studio_fbx(studio_fbx, evidence['native_normals'])
     previews = []
     for view, name in cameras.items():
         scene = bpy.context.scene
@@ -275,18 +403,22 @@ def create_candidate(manifest, job_directory):
             'save_reopen': 'pass', 'save_reopen_scope': 'same_process',
             'fresh_process_reopen': 'not_run', 'visual_review': 'pending',
             'blender': bpy.app.version_string, 'build': bpy.app.build_hash.decode(),
-            'limitations': ['Native importer preservation checked after import, not full GLB semantic equivalence',
+            **evidence,
+            'limitations': ['Native FBX geometry and shading checked after import; publisher signature not verified'
+                            if studio_fbx is not None else 'Native importer preservation checked after import, not full GLB semantic equivalence',
                             'No retopology, clothing completion, rigging or deformation quality claim',
                             'Semantic part count does not certify production separation',
                             'Material and geometry quality require actual image review']}
 
 
-def verify_candidate(candidate_file, expected_content):
+def verify_candidate(candidate_file, expected_content, *, studio_fbx=None, native_normals=None):
     _require_background()
     bpy.ops.wm.open_mainfile(filepath=str(candidate_file), load_ui=False, use_scripts=False)
     actual = snapshot()
     if actual != expected_content:
         raise ValueError('Independent candidate content differs from import report')
+    if studio_fbx is not None:
+        verify_studio_fbx(studio_fbx, native_normals)
     return actual
 
 

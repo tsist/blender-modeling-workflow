@@ -1,8 +1,8 @@
 """External model workflow with a shared API core and explicit scene handoff."""
 bl_info = {
-    'name': 'Modeling Workflow', 'author': 'Blender AI', 'version': (0, 1, 13),
-    'blender': (5, 2, 0), 'location': 'View3D > Sidebar > Modeling Workflow',
-    'description': 'Review generated model candidates and adopt into a new scene',
+    'name': '建模工作台', 'author': 'Blender AI', 'version': (1, 0, 0),
+    'blender': (5, 3, 0), 'location': '3D 视口 > 侧栏 > M·建模',
+    'description': '导入、比选与整理模型，并导出可交换资产',
     'category': 'Object',
 }
 
