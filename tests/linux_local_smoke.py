@@ -104,8 +104,11 @@ class LocalTests(unittest.TestCase):
         pid=int(marker.read_text())
         for _ in range(100):
             statfile=Path(f'/proc/{pid}/stat')
-            try:state=statfile.read_text().rsplit(')',1)[1].split()[0]
-            except FileNotFoundError:break
+            try:
+                state = statfile.read_text().rsplit(')', 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                # procfs may lose the process between opening stat and reading it.
+                break
             if state=='Z':break
             time.sleep(.01)
         else:self.fail('owned reader remained running after cancellation')
